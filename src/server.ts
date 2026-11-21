@@ -87,4 +87,44 @@ export default {
       return brandedErrorResponse();
     }
   },
+  async scheduled(
+    event: { cron?: string; scheduledTime?: number },
+    env: unknown,
+    ctx: { waitUntil?: (promise: Promise<unknown>) => void },
+  ) {
+    applyRuntimeEnv(env);
+    const task = (async () => {
+      try {
+        const [{ runIngestion }, { OWNER_ID }, { logInfo, logError }] = await Promise.all([
+          import("./lib/ingest/run.server"),
+          import("./lib/owner.server"),
+          import("./lib/logger.server"),
+        ]);
+        logInfo("cron.ingest", "Starting scheduled daily ingestion", {
+          cron: event.cron ?? "unknown",
+          scheduledTime: event.scheduledTime ?? Date.now(),
+        });
+        const summaries = await runIngestion(OWNER_ID);
+        logInfo("cron.ingest", "Completed scheduled daily ingestion", {
+          sources: summaries.length,
+          inserted: summaries.reduce((acc, s) => acc + s.inserted, 0),
+          enriched: summaries.reduce((acc, s) => acc + s.enriched, 0),
+          errors: summaries.filter((s) => Boolean(s.error)).length,
+        });
+      } catch (error) {
+        const msg = error instanceof Error ? error.message : String(error);
+        try {
+          const { logError } = await import("./lib/logger.server");
+          logError("cron.ingest", "Scheduled daily ingestion failed", { error: msg });
+        } catch {
+          console.error("[cron.ingest] Scheduled daily ingestion failed", error);
+        }
+      }
+    })();
+    if (ctx && typeof ctx.waitUntil === "function") {
+      ctx.waitUntil(task);
+    } else {
+      await task;
+    }
+  },
 };

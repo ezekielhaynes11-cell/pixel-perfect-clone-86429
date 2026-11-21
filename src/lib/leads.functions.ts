@@ -28,6 +28,30 @@ export function getActiveCutoffIso(): string {
   return new Date(Date.now() - ACTIVE_LEAD_WINDOW_MS).toISOString();
 }
 
+/**
+ * Deduplicate lead rows by `id` and `(source, source_external_id)` while preserving order.
+ */
+export function dedupeLeadRows<
+  T extends { id?: string | null; source?: string | null; source_external_id?: string | null },
+>(rows: T[]): T[] {
+  const seenIds = new Set<string>();
+  const seenSourceKeys = new Set<string>();
+  const result: T[] = [];
+  for (const row of rows) {
+    if (row.id) {
+      if (seenIds.has(row.id)) continue;
+      seenIds.add(row.id);
+    }
+    if (row.source && row.source_external_id) {
+      const key = `${row.source}::${row.source_external_id}`;
+      if (seenSourceKeys.has(key)) continue;
+      seenSourceKeys.add(key);
+    }
+    result.push(row);
+  }
+  return result;
+}
+
 export async function fetchActiveLeadsWithRetry(activeCutoff: string, retries = 2) {
   let attempt = 0;
   while (attempt <= retries) {
@@ -38,8 +62,9 @@ export async function fetchActiveLeadsWithRetry(activeCutoff: string, retries = 
         .eq("enriched", true)
         .gte("date_ingested", activeCutoff)
         .gte("confidence", MIN_QUALIFIED_CONFIDENCE)
-        .order("confidence", { ascending: false })
         .order("date_ingested", { ascending: false })
+        .order("date_discovered", { ascending: false })
+        .order("confidence", { ascending: false })
         .limit(500);
 
       if (res.error) {
@@ -69,6 +94,8 @@ export async function fetchActiveLeadsWithRetry(activeCutoff: string, retries = 
           .select(LEAD_LIST_COLUMNS)
           .eq("enriched", true)
           .gte("confidence", MIN_QUALIFIED_CONFIDENCE)
+          .order("date_ingested", { ascending: false })
+          .order("date_discovered", { ascending: false })
           .order("confidence", { ascending: false })
           .limit(200);
 
@@ -76,14 +103,16 @@ export async function fetchActiveLeadsWithRetry(activeCutoff: string, retries = 
           logWarn("leads.list", "Active cutoff returned 0 leads, serving latest qualified leads", {
             fallbackCount: fallbackRes.data?.length,
           });
-          return fallbackRes.data ?? [];
+          return dedupeLeadRows(fallbackRes.data ?? []);
         }
 
-        logWarn("leads.list", "Active cutoff and fallback query returned 0 leads, serving curated baseline snapshot");
-        return CURATED_BASELINE_LEADS;
+        // Database is reachable but genuinely empty: return [] rather than recycling
+        // static baseline leads so the UI triggers live ingestion cleanly.
+        logWarn("leads.list", "Active cutoff and fallback query returned 0 leads");
+        return [];
       }
 
-      return res.data ?? [];
+      return dedupeLeadRows(res.data ?? []);
     } catch (err) {
       if (attempt < retries) {
         logWarn("leads.list", "Exception during leads fetch, retrying...", {
@@ -151,7 +180,7 @@ export const listLeads = createServerFn({ method: "GET" })
       return activeLeads;
     }
 
-    return [...activeLeads, ...(archivedRes.data ?? [])];
+    return dedupeLeadRows([...activeLeads, ...(archivedRes.data ?? [])]);
   });
 
 export const getArchivedLeadCount = createServerFn({ method: "GET" }).handler(async () => {

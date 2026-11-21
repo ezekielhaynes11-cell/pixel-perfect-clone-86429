@@ -2,17 +2,26 @@ import { z } from "zod";
 import { logWarn } from "../logger.server";
 import { loadKeywords } from "./keywords.server";
 import { isAmbiguousExtraTerm } from "./medical-gate";
+import {
+  getDayOfYearIndex,
+  isWithinRecencyWindow,
+  parseSafeIsoDate,
+  selectRotatedSlice,
+} from "./query-rotation.server";
 import type { RawLead } from "./types";
 
 const BASE = "https://public.api.bsky.app/xrpc/app.bsky.feed.searchPosts";
 const REQUEST_TIMEOUT_MS = 6_000;
 const MAX_QUERIES = 6;
+const DEFAULT_MAX_AGE_DAYS = 7;
 
 const BASE_QUERIES = [
   '"POCUS" ultrasound',
   '"ultrasound recall"',
   '"VA hospital" ultrasound',
   '"point of care ultrasound"',
+  '"cath lab" hospital',
+  '"MRI" hospital expansion',
 ];
 
 const bskyPostSchema = z
@@ -68,14 +77,23 @@ async function runSingleBlueskyQuery(query: string, perQuery: number): Promise<B
   return parsed.posts ?? [];
 }
 
-export async function fetchBluesky(opts: { perQuery?: number } = {}): Promise<RawLead[]> {
-  const { perQuery = 12 } = opts;
+export async function fetchBluesky(
+  opts: { perQuery?: number; maxAgeDays?: number; now?: Date } = {},
+): Promise<RawLead[]> {
+  const { perQuery = 12, maxAgeDays = DEFAULT_MAX_AGE_DAYS, now = new Date() } = opts;
+  const dayIndex = getDayOfYearIndex(now);
   const kw = await loadKeywords();
-  const vendorQueries = [...kw.vendors, ...kw.products]
-    .map(buildBlueskySearchQuery)
-    .filter((q): q is string => q !== null)
-    .slice(0, 4);
-  const queries = Array.from(new Set([...BASE_QUERIES, ...vendorQueries])).slice(0, MAX_QUERIES);
+
+  const rotatedBase = selectRotatedSlice(BASE_QUERIES, 2, dayIndex);
+  const vendorPool = Array.from(
+    new Set(
+      [...kw.vendors, ...kw.products, ...kw.focusConcepts]
+        .map(buildBlueskySearchQuery)
+        .filter((q): q is string => q !== null),
+    ),
+  );
+  const rotatedVendors = selectRotatedSlice(vendorPool, 4, dayIndex);
+  const queries = Array.from(new Set([...rotatedBase, ...rotatedVendors])).slice(0, MAX_QUERIES);
 
   const settled = await Promise.allSettled(
     queries.map((query) => runSingleBlueskyQuery(query, perQuery)),
@@ -98,8 +116,12 @@ export async function fetchBluesky(opts: { perQuery?: number } = {}): Promise<Ra
       seen.add(post.uri);
       const text = (post.record?.text ?? "").trim();
       if (!text) continue;
+      const created =
+        parseSafeIsoDate(post.record?.createdAt) ??
+        parseSafeIsoDate(post.indexedAt) ??
+        now.toISOString();
+      if (!isWithinRecencyWindow(created, maxAgeDays, now.getTime())) continue;
       const webUrl = uriToWebUrl(post.uri, post.author?.handle);
-      const created = post.record?.createdAt ?? post.indexedAt ?? new Date().toISOString();
       results.push({
         source: "bluesky",
         source_external_id: `bsky:${post.uri}`,

@@ -1,4 +1,5 @@
 import { logWarn } from "../logger.server";
+import { isWithinRecencyWindow, parseSafeIsoDate } from "./query-rotation.server";
 import type { RawLead } from "./types";
 
 // Free RSS feeds — VA News + HRSA press releases. Filtered by territory + imaging keywords.
@@ -9,7 +10,8 @@ const FEEDS = [
 
 const TERRITORY_RX = /\b(texas|oklahoma|arkansas|louisiana|TX|OK|AR|LA)\b/i;
 const TOPIC_RX =
-  /\b(imaging|ultrasound|modernization|equipment|rural hospital|capital|grant|expansion|fellowship|cath|monitor)\b/i;
+  /\b(imaging|ultrasound|mri|ct\s+scan|radiology|cath\s+lab|modernization|medical\s+equipment|rural\s+hospital|critical\s+access|capital\s+budget|telehealth|patient\s+monitor|fellowship)\b/i;
+const DEFAULT_MAX_AGE_DAYS = 30;
 
 interface FeedItem {
   title: string;
@@ -56,8 +58,12 @@ function parseRss(xml: string): FeedItem[] {
   return items;
 }
 
-export async function fetchFundingRss(): Promise<RawLead[]> {
+export async function fetchFundingRss(
+  opts: { maxAgeDays?: number; now?: Date } = {},
+): Promise<RawLead[]> {
+  const { maxAgeDays = DEFAULT_MAX_AGE_DAYS, now = new Date() } = opts;
   const out: RawLead[] = [];
+
   for (const f of FEEDS) {
     try {
       const response = await fetch(f.url, {
@@ -75,8 +81,11 @@ export async function fetchFundingRss(): Promise<RawLead[]> {
         const isVaTopic = /\b(VA|Veterans Affairs)\b/i.test(`${f.label} ${haystack}`);
         if (!territoryHit && !isVaTopic) continue;
 
+        const parsedDate = parseSafeIsoDate(it.pubDate);
+        if (parsedDate && !isWithinRecencyWindow(parsedDate, maxAgeDays, now.getTime())) continue;
+
         const id = it.guid || it.link || it.title;
-        const date = it.pubDate ? new Date(it.pubDate).toISOString() : new Date().toISOString();
+        const date = parsedDate ?? now.toISOString();
         out.push({
           source: "funding_rss",
           source_external_id: `funding_rss:${id}`,

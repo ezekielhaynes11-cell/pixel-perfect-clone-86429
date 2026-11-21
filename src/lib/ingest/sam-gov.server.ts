@@ -1,6 +1,7 @@
 import { z } from "zod";
 import { logWarn } from "../logger.server";
 import { sanitizeErrorText } from "./medical-gate";
+import { getDayOfYearIndex, parseSafeIsoDate, selectRotatedSlice } from "./query-rotation.server";
 import type { RawLead, LeadContact } from "./types";
 import { PHILLIPS_KEYWORDS } from "./types";
 
@@ -187,13 +188,14 @@ export async function fetchSamGov(
 
   let rows: SamOpportunity[];
   try {
-    const [batch1, batch2] = await Promise.all([
+    const [batch1, batch2, batch3] = await Promise.all([
       fetchByNaics(trimmedKey, "339112", postedFrom, postedTo, limit),
       fetchByNaics(trimmedKey, "334510", postedFrom, postedTo, limit),
+      fetchByNaics(trimmedKey, "334517", postedFrom, postedTo, limit),
     ]);
     const seen = new Set<string>();
     rows = [];
-    for (const opportunity of [...batch1, ...batch2]) {
+    for (const opportunity of [...batch1, ...batch2, ...batch3]) {
       if (!seen.has(opportunity.noticeId)) {
         seen.add(opportunity.noticeId);
         rows.push(opportunity);
@@ -212,11 +214,17 @@ export async function fetchSamGov(
   }
 
   const kwLower = PHILLIPS_KEYWORDS.map((k) => k.toLowerCase());
+  const nowMs = Date.now();
 
   return rows
     .filter((o) => {
       const state = o.placeOfPerformance?.state?.name ?? o.placeOfPerformance?.state?.code ?? "";
       return TERRITORY_STATE_NAMES.has(state);
+    })
+    .filter((o) => {
+      if (!o.responseDeadLine) return true;
+      const deadlineIso = parseSafeIsoDate(o.responseDeadLine);
+      return !deadlineIso || new Date(deadlineIso).getTime() >= nowMs - 86400_000;
     })
     .filter((o) => {
       const blob = `${o.title ?? ""} ${o.description ?? ""}`.toLowerCase();
@@ -312,10 +320,13 @@ async function fetchByNaics(
 export async function fetchUsaSpendingFallback(opts: {
   daysBack?: number;
   limit?: number;
+  page?: number;
+  now?: Date;
 }): Promise<RawLead[]> {
-  const { daysBack = 180, limit = 25 } = opts;
-  const startDate = new Date(Date.now() - daysBack * 86400_000).toISOString().slice(0, 10);
-  const endDate = new Date().toISOString().slice(0, 10);
+  const { daysBack = 180, limit = 25, now = new Date() } = opts;
+  const page = opts.page ?? (getDayOfYearIndex(now) % 3) + 1;
+  const startDate = new Date(now.getTime() - daysBack * 86400_000).toISOString().slice(0, 10);
+  const endDate = now.toISOString().slice(0, 10);
 
   const response = await fetch(USASPENDING_BASE, {
     method: "POST",
@@ -349,7 +360,7 @@ export async function fetchUsaSpendingFallback(opts: {
         time_period: [{ start_date: startDate, end_date: endDate }],
       },
       limit: Math.min(Math.max(limit, 15), 40),
-      page: 1,
+      page,
       sort: "Start Date",
       order: "desc",
     }),
@@ -438,9 +449,20 @@ export async function fetchUsaSpendingFallback(opts: {
   return leads;
 }
 
-export async function fetchNihReporterFallback(opts: { limit?: number } = {}): Promise<RawLead[]> {
-  const { limit = 20 } = opts;
-  const currentYear = new Date().getFullYear();
+const NIH_SEARCH_SLICES = [
+  "ultrasound echocardiography POCUS Doppler",
+  "MRI CT radiology fluoroscopy imaging",
+  "catheterization defibrillator ventilator ECMO monitoring",
+] as const;
+
+export async function fetchNihReporterFallback(
+  opts: { limit?: number; offset?: number; now?: Date } = {},
+): Promise<RawLead[]> {
+  const { limit = 20, now = new Date() } = opts;
+  const currentYear = now.getFullYear();
+  const dayIndex = getDayOfYearIndex(now);
+  const offset = opts.offset ?? (dayIndex % 4) * 10;
+  const [searchText] = selectRotatedSlice(NIH_SEARCH_SLICES, 1, dayIndex);
 
   const response = await fetch(NIH_REPORTER_BASE, {
     method: "POST",
@@ -456,11 +478,10 @@ export async function fetchNihReporterFallback(opts: { limit?: number } = {}): P
         advanced_text_search: {
           operator: "or",
           search_field: "projecttitle,terms",
-          search_text:
-            "ultrasound echocardiography MRI catheterization fluoroscopy defibrillator cardiography",
+          search_text: searchText,
         },
       },
-      offset: 0,
+      offset,
       limit: Math.min(Math.max(limit, 10), 30),
       sort_field: "award_notice_date",
       sort_order: "desc",
@@ -515,9 +536,7 @@ export async function fetchNihReporterFallback(opts: { limit?: number } = {}): P
       })
       .filter((c) => Boolean(c.name));
 
-    const discoveredIso = proj.award_notice_date
-      ? new Date(proj.award_notice_date).toISOString()
-      : new Date().toISOString();
+    const discoveredIso = parseSafeIsoDate(proj.award_notice_date) ?? now.toISOString();
 
     leads.push({
       source: "sam_gov",

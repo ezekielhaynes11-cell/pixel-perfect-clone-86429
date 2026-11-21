@@ -20,6 +20,23 @@ export const LIVE_WINDOW_MS = 26 * 60 * 60 * 1000;
 
 export type RefreshStatusValue = "idle" | "running" | "succeeded" | "failed";
 
+const refreshStatusEnum = z.enum(["idle", "running", "succeeded", "failed"]);
+
+const refreshStateRowSchema = z.object({
+  status: z.string(),
+  trigger: z.string().nullable(),
+  last_attempted_at: z.string().nullable(),
+  last_succeeded_at: z.string().nullable(),
+  records_scanned: z.number().nullable().optional(),
+  records_updated: z.number().nullable().optional(),
+  sources_ok: z.number().nullable().optional(),
+  sources_failed: z.number().nullable().optional(),
+  error_message: z.string().nullable(),
+  updated_at: z.string().nullable().optional(),
+});
+
+type RefreshStateRow = z.infer<typeof refreshStateRowSchema>;
+
 export interface RefreshStatus {
   status: RefreshStatusValue;
   trigger: string | null;
@@ -40,19 +57,6 @@ function safeMessage(raw: string): string {
   return sanitizeErrorText(raw, 300);
 }
 
-interface RefreshStateRow {
-  status: string;
-  trigger: string | null;
-  last_attempted_at: string | null;
-  last_succeeded_at: string | null;
-  records_scanned: number;
-  records_updated: number;
-  sources_ok: number;
-  sources_failed: number;
-  error_message: string | null;
-  updated_at?: string | null;
-}
-
 function emptyRefreshStatus(): RefreshStatus {
   return {
     status: "idle",
@@ -69,10 +73,16 @@ function emptyRefreshStatus(): RefreshStatus {
   };
 }
 
+function parseRefreshStateRow(raw: unknown): RefreshStateRow | null {
+  const parsed = refreshStateRowSchema.safeParse(raw);
+  return parsed.success ? parsed.data : null;
+}
+
 function toStatus(row: RefreshStateRow, alreadyRunning = false): RefreshStatus {
   const succeeded = row.last_succeeded_at ? new Date(row.last_succeeded_at).getTime() : 0;
+  const parsedStatus = refreshStatusEnum.safeParse(row.status);
   return {
-    status: (row.status as RefreshStatusValue) ?? "idle",
+    status: parsedStatus.success ? parsedStatus.data : "idle",
     trigger: row.trigger,
     lastAttemptedAt: row.last_attempted_at,
     lastSucceededAt: row.last_succeeded_at,
@@ -138,11 +148,18 @@ export const getRefreshStatus = createServerFn({ method: "GET" }).handler(async 
       return emptyRefreshStatus();
     }
 
+    const parsedData = parseRefreshStateRow(data);
+    if (!parsedData) {
+      return emptyRefreshStatus();
+    }
+
     // Auto-heal an abandoned "running" claim (e.g. tab closed or hot-reloaded mid-sync)
     // or a legacy lock collision error so the UI never gets wedged.
-    if (shouldAutoHealRefreshState(data as RefreshStateRow)) {
-      const recoveredStatus: RefreshStatusValue = data.last_succeeded_at ? "succeeded" : "idle";
-      const { data: cleared } = await supabaseAdmin
+    if (shouldAutoHealRefreshState(parsedData)) {
+      const recoveredStatus: RefreshStatusValue = parsedData.last_succeeded_at
+        ? "succeeded"
+        : "idle";
+      const { data: cleared, error: clearErr } = await supabaseAdmin
         .from("refresh_state")
         .update({
           status: recoveredStatus,
@@ -152,10 +169,16 @@ export const getRefreshStatus = createServerFn({ method: "GET" }).handler(async 
         .eq("id", ROW_ID)
         .select(SELECT_COLS)
         .maybeSingle();
-      if (cleared) return toStatus(cleared as RefreshStateRow);
+      if (clearErr) {
+        logWarn("refresh.status", "Failed to auto-heal refresh_state", {
+          error: clearErr.message,
+        });
+      }
+      const parsedCleared = cleared ? parseRefreshStateRow(cleared) : null;
+      if (parsedCleared) return toStatus(parsedCleared);
     }
 
-    return toStatus(data as RefreshStateRow);
+    return toStatus(parsedData);
   } catch (err) {
     logWarn("refresh.status", "Exception in getRefreshStatus", {
       error: err instanceof Error ? err.message : String(err),
@@ -181,14 +204,21 @@ export const beginRefresh = createServerFn({ method: "POST" })
     try {
       const now = new Date();
 
-      const { data: current } = await supabaseAdmin
+      const { data: current, error: currentErr } = await supabaseAdmin
         .from("refresh_state")
         .select(SELECT_COLS)
         .eq("id", ROW_ID)
         .maybeSingle();
 
-      if (shouldDedupeAutoRefresh(data.trigger, current as RefreshStateRow | null, now.getTime())) {
-        return toStatus(current as RefreshStateRow, true);
+      if (currentErr) {
+        logWarn("refresh.begin", "Failed to read current refresh_state", {
+          error: currentErr.message,
+        });
+      }
+
+      const parsedCurrent = current ? parseRefreshStateRow(current) : null;
+      if (shouldDedupeAutoRefresh(data.trigger, parsedCurrent, now.getTime())) {
+        return parsedCurrent ? toStatus(parsedCurrent, true) : emptyRefreshStatus();
       }
 
       const payload = {
@@ -215,7 +245,8 @@ export const beginRefresh = createServerFn({ method: "POST" })
         });
         return emptyRefreshStatus();
       }
-      return row ? toStatus(row as RefreshStateRow) : emptyRefreshStatus();
+      const parsedRow = row ? parseRefreshStateRow(row) : null;
+      return parsedRow ? toStatus(parsedRow) : emptyRefreshStatus();
     } catch (err) {
       logWarn("refresh.begin", "Exception in beginRefresh", {
         error: err instanceof Error ? err.message : String(err),
@@ -264,7 +295,8 @@ export const completeRefresh = createServerFn({ method: "POST" })
         });
         return null;
       }
-      return row ? toStatus(row as RefreshStateRow) : null;
+      const parsedRow = row ? parseRefreshStateRow(row) : null;
+      return parsedRow ? toStatus(parsedRow) : null;
     } catch (err) {
       logWarn("refresh.complete", "Exception in completeRefresh", {
         error: err instanceof Error ? err.message : String(err),
@@ -272,3 +304,46 @@ export const completeRefresh = createServerFn({ method: "POST" })
       return null;
     }
   });
+
+/**
+ * Record a server-side batch/cron ingestion outcome in `refresh_state` so
+ * `lastSucceededAt` and `isLive` reflect automated daily runs accurately.
+ */
+export async function recordCronRefreshOutcome(outcome: {
+  ok: boolean;
+  trigger: "cron" | "manual";
+  recordsScanned: number;
+  recordsUpdated: number;
+  sourcesOk: number;
+  sourcesFailed: number;
+  errorMessage?: string;
+}): Promise<void> {
+  try {
+    const now = new Date().toISOString();
+    const payload = {
+      id: ROW_ID,
+      status: outcome.ok ? "succeeded" : "failed",
+      trigger: outcome.trigger,
+      last_attempted_at: now,
+      records_scanned: outcome.recordsScanned,
+      records_updated: outcome.recordsUpdated,
+      sources_ok: outcome.sourcesOk,
+      sources_failed: outcome.sourcesFailed,
+      error_message: outcome.errorMessage ? safeMessage(outcome.errorMessage) : null,
+      updated_at: now,
+      ...(outcome.ok ? { last_succeeded_at: now } : {}),
+    };
+    const { error } = await supabaseAdmin
+      .from("refresh_state")
+      .upsert(payload, { onConflict: "id" });
+    if (error) {
+      logWarn("refresh.cron", "Failed to upsert refresh_state for cron outcome", {
+        error: error.message,
+      });
+    }
+  } catch (err) {
+    logWarn("refresh.cron", "Exception recording cron refresh outcome", {
+      error: err instanceof Error ? err.message : String(err),
+    });
+  }
+}

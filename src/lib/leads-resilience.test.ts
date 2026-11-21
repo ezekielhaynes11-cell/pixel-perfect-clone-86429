@@ -7,7 +7,7 @@ vi.mock("@/integrations/supabase/client.server", () => ({
   },
 }));
 
-import { fetchActiveLeadsWithRetry } from "./leads.functions";
+import { dedupeLeadRows, fetchActiveLeadsWithRetry } from "./leads.functions";
 
 describe("Leads functions resilience & fault-tolerance", () => {
   beforeEach(() => {
@@ -144,5 +144,29 @@ describe("Leads functions resilience & fault-tolerance", () => {
     expect(result.length).toBeGreaterThan(0);
     expect(result[0]).toHaveProperty("title");
     expect(result[0]).toHaveProperty("confidence");
+  });
+
+  it("returns empty array instead of static baseline leads when database is healthy but empty", async () => {
+    fromMock.mockImplementation(() => ({
+      select: vi.fn().mockReturnThis(),
+      eq: vi.fn().mockReturnThis(),
+      gte: vi.fn().mockReturnThis(),
+      order: vi.fn().mockReturnThis(),
+      limit: vi.fn().mockResolvedValue({ data: [], error: null }),
+    }));
+
+    const result = await fetchActiveLeadsWithRetry(new Date().toISOString(), 1);
+    expect(result).toEqual([]);
+  });
+
+  it("deduplicates lead rows by id and (source, source_external_id)", () => {
+    const deduped = dedupeLeadRows([
+      { id: "1", source: "sam_gov", source_external_id: "ext-1" },
+      { id: "1", source: "sam_gov", source_external_id: "ext-1" },
+      { id: "2", source: "sam_gov", source_external_id: "ext-1" },
+      { id: "3", source: "openfda", source_external_id: "ext-1" },
+    ]);
+    expect(deduped).toHaveLength(2);
+    expect(deduped.map((r) => r.id)).toEqual(["1", "3"]);
   });
 });

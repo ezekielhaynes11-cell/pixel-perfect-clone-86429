@@ -1,3 +1,4 @@
+import { getDayOfYearIndex, parseSafeIsoDate, selectRotatedSlice } from "./query-rotation.server";
 import type { LeadContact, RawLead } from "./types";
 import { PHILLIPS_KEYWORDS } from "./types";
 
@@ -13,25 +14,37 @@ const TERRITORY_STATES: Record<string, string> = {
 };
 const TERRITORY_ABBREVS = new Set(Object.values(TERRITORY_STATES));
 
+const MODALITY_QUERY_SLICES = [
+  '(imaging OR MRI OR ultrasound OR POCUS OR "CT scanner" OR radiology)',
+  '("cath lab" OR cardiac OR echocardiography OR catheterization OR defibrillator)',
+  '(ventilator OR "patient monitor" OR ECMO OR "infusion pump" OR anesthesia)',
+] as const;
+
 export async function fetchClinicalTrials(
-  opts: { daysBack?: number; limit?: number } = {},
+  opts: { daysBack?: number; limit?: number; pageToken?: string; now?: Date } = {},
 ): Promise<RawLead[]> {
-  const { daysBack = 21, limit = 80 } = opts;
-  const since = new Date(Date.now() - daysBack * 86400_000).toISOString().slice(0, 10);
+  const { daysBack = 14, limit = 80, pageToken, now = new Date() } = opts;
+  const since = new Date(now.getTime() - daysBack * 86400_000).toISOString().slice(0, 10);
+  const dayIndex = getDayOfYearIndex(now);
+  const [modalitySlice] = selectRotatedSlice(MODALITY_QUERY_SLICES, 1, dayIndex);
 
   // Restrict to territory states and recently posted or updated imaging/cardiac/critical-care studies.
   const stateFilter =
     "(AREA[LocationState]Texas OR AREA[LocationState]Oklahoma OR AREA[LocationState]Arkansas OR AREA[LocationState]Louisiana)";
-  const term = `AREA[LastUpdatePostDate]RANGE[${since},MAX] AND AREA[LocationCountry]United States AND ${stateFilter} AND (imaging OR MRI OR ultrasound OR "cath lab" OR cardiac OR ventilator OR "patient monitor")`;
+  const term = `AREA[LastUpdatePostDate]RANGE[${since},MAX] AND AREA[LocationCountry]United States AND ${stateFilter} AND ${modalitySlice}`;
 
   const params = new URLSearchParams({
     "query.term": term,
     "filter.overallStatus": "RECRUITING|NOT_YET_RECRUITING|ENROLLING_BY_INVITATION",
+    sort: "LastUpdatePostDate:desc",
     pageSize: String(limit),
     format: "json",
     fields:
-      "NCTId,BriefTitle,OfficialTitle,StudyFirstPostDate,OverallStatus,LeadSponsorName,ResponsiblePartyInvestigatorFullName,ResponsiblePartyInvestigatorTitle,ResponsiblePartyInvestigatorAffiliation,CentralContactName,CentralContactRole,CentralContactPhone,CentralContactEMail,OverallOfficialName,OverallOfficialRole,OverallOfficialAffiliation,LocationFacility,LocationCity,LocationState,LocationZip,LocationContactName,LocationContactRole,LocationContactPhone,LocationContactEMail,Condition,InterventionName,BriefSummary",
+      "NCTId,BriefTitle,OfficialTitle,StudyFirstPostDate,LastUpdatePostDate,OverallStatus,LeadSponsorName,ResponsiblePartyInvestigatorFullName,ResponsiblePartyInvestigatorTitle,ResponsiblePartyInvestigatorAffiliation,CentralContactName,CentralContactRole,CentralContactPhone,CentralContactEMail,OverallOfficialName,OverallOfficialRole,OverallOfficialAffiliation,LocationFacility,LocationCity,LocationState,LocationZip,LocationContactName,LocationContactRole,LocationContactPhone,LocationContactEMail,Condition,InterventionName,BriefSummary",
   });
+  if (pageToken) {
+    params.set("pageToken", pageToken);
+  }
 
   const response = await fetch(`${BASE}?${params}`, {
     headers: { Accept: "application/json", "User-Agent": "YieldArchitect/1.0" },
@@ -71,9 +84,10 @@ export async function fetchClinicalTrials(
             `Conditions: ${f.conditions.join(", ")}`,
             `Interventions: ${f.interventions.join(", ")}`,
             `First posted: ${f.posted}`,
+            `Last updated: ${f.lastUpdated}`,
             `Summary: ${f.summary}`,
           ].join("\n"),
-          date_discovered: f.posted ?? new Date().toISOString(),
+          date_discovered: f.lastUpdated || f.posted || now.toISOString(),
           raw_payload: f.raw as unknown as Record<string, unknown>,
           source_contacts: f.contacts,
         };
@@ -92,7 +106,11 @@ interface CtContactItem {
 interface CtStudy {
   protocolSection?: {
     identificationModule?: { nctId?: string; briefTitle?: string; officialTitle?: string };
-    statusModule?: { overallStatus?: string; studyFirstPostDateStruct?: { date?: string } };
+    statusModule?: {
+      overallStatus?: string;
+      studyFirstPostDateStruct?: { date?: string };
+      lastUpdatePostDateStruct?: { date?: string };
+    };
     sponsorCollaboratorsModule?: {
       leadSponsor?: { name?: string };
       responsibleParty?: {
@@ -208,9 +226,8 @@ function flatten(s: CtStudy) {
   const title =
     p.identificationModule?.briefTitle ?? p.identificationModule?.officialTitle ?? "Untitled trial";
   const status = p.statusModule?.overallStatus ?? "";
-  const posted = p.statusModule?.studyFirstPostDateStruct?.date
-    ? new Date(p.statusModule.studyFirstPostDateStruct.date).toISOString()
-    : "";
+  const posted = parseSafeIsoDate(p.statusModule?.studyFirstPostDateStruct?.date) ?? "";
+  const lastUpdated = parseSafeIsoDate(p.statusModule?.lastUpdatePostDateStruct?.date) ?? "";
   const sponsor = p.sponsorCollaboratorsModule?.leadSponsor?.name ?? "";
   const locations = p.contactsLocationsModule?.locations ?? [];
 
@@ -241,6 +258,7 @@ function flatten(s: CtStudy) {
     title,
     status,
     posted,
+    lastUpdated,
     sponsor,
     sites,
     territorySites,

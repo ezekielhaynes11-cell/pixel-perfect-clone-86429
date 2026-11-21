@@ -1,13 +1,22 @@
 import type { RawLead } from "./types";
 
-const GATE_BYPASS_SOURCES = new Set<string>([
-  "rural_rht",
-  "openfda",
-  "clinicaltrials",
-  "cms_open_payments",
+const GATE_BYPASS_SOURCES = new Set<string>(["rural_rht", "cms_open_payments"]);
+
+const UNSTRUCTURED_SOURCES = new Set<string>([
+  "reddit",
+  "bluesky",
+  "gdelt",
+  "gdelt_m_and_a",
+  "gdelt_va_funding",
+  "news",
+  "funding_rss",
 ]);
 
-const CLINICAL_SUBSTRING_TERMS = [
+/**
+ * High-specificity Philips portfolio modalities, clinical imaging, and procurement signals
+ * that indicate genuine medtech/clinical relevance on their own.
+ */
+const STRONG_CLINICAL_SUBSTRING_TERMS = [
   "critical access hospital",
   "rural emergency hospital",
   "rural health transformation",
@@ -24,30 +33,21 @@ const CLINICAL_SUBSTRING_TERMS = [
   "oncolog",
   "emergency medicine",
   "emergency department",
-  "emergency room",
   "anesthesi",
-  "surgical",
-  "surgery",
-  "hospital",
-  "health system",
-  "healthcare",
-  "health care",
-  "medical center",
-  "physician",
-  "nurse",
-  "patient",
   "va medical",
   "va healthcare",
   "veterans health",
   "veterans affairs",
   "indian health service",
-  "imaging",
   "ct scan",
   "pet/ct",
   "x-ray",
   "fluoroscop",
   "defibrillator",
   "ventilator",
+  "infusion pump",
+  "patient monitor",
+  "telemetry monitor",
   "transducer",
   "biomed",
   "medtech",
@@ -57,9 +57,35 @@ const CLINICAL_SUBSTRING_TERMS = [
   "point of care",
   "electrophysiolog",
   "intravascular",
+  "imaging system",
+  "imaging center",
+  "capital budget",
+  "new wing",
 ];
 
-const CLINICAL_WORD_BOUNDARY_RX = /\b(mri|icu|ehr|emr|fda|ecmo|pacs|ivus|ekg|ecg|clinic)\b/i;
+/**
+ * Generic healthcare context terms that are too noisy on their own for social/news feeds
+ * unless paired with a procurement, territory, or equipment signal.
+ */
+const GENERIC_HEALTHCARE_TERMS = [
+  "hospital",
+  "health system",
+  "healthcare",
+  "health care",
+  "medical center",
+  "physician",
+  "nurse",
+  "patient",
+  "surgical",
+  "surgery",
+  "emergency room",
+  "imaging",
+];
+
+const PROCUREMENT_OR_TERRITORY_CONTEXT_RX =
+  /\b(texas|oklahoma|arkansas|louisiana|tx|ok|ar|la|rfp|rfq|solicitation|procurement|capital|grant|hrsa|cms|expansion|modernization|fellowship|equipment|fleet|upgrade|replace|replacement|acquisition|merger|eol|end of life)\b/i;
+
+const CLINICAL_WORD_BOUNDARY_RX = /\b(mri|icu|ehr|emr|ecmo|pacs|ivus|ekg|ecg)\b/i;
 
 const POCUS_RX = /\bpocus\b/i;
 const HOCUS_POCUS_NOISE_RX = /\bhocus[\s-]*pocus\b/i;
@@ -90,7 +116,7 @@ const AMBIGUOUS_EXTRA_TERMS = new Set<string>([
 ]);
 
 const NON_MEDICAL_NOISE_RX =
-  /\b(animal medical|veterinary|vet clinic|equine|canine|feline|hocus[\s-]*pocus|witch film|halloween shirts?|prog rock|careerowl\.in|fresher alert)\b/i;
+  /\b(animal medical|veterinary|vet clinic|equine|canine|feline|hocus[\s-]*pocus|witch film|halloween shirts?|prog rock|careerowl\.in|fresher alert|job alert|orthopedic screw|dental floss|contact lens(?:es)?|breast implant|surgical gown|adhesive bandage)\b/i;
 
 const SYNTHETIC_METADATA_LINE_RX = /^(?:query|matched terms|query slice):.*$/gim;
 
@@ -105,13 +131,13 @@ export function isAmbiguousExtraTerm(term: string): boolean {
 }
 
 export function passesMedicalGate(raw: RawLead, extraTerms: string[] = []): boolean {
-  if (GATE_BYPASS_SOURCES.has(raw.source)) return true;
-
   const cleanedRawText = raw.raw_text.replace(SYNTHETIC_METADATA_LINE_RX, " ");
   const haystack = `${raw.title} ${cleanedRawText} ${raw.source_url ?? ""}`.toLowerCase();
   if (NON_MEDICAL_NOISE_RX.test(haystack)) return false;
 
-  if (CLINICAL_SUBSTRING_TERMS.some((term) => haystack.includes(term))) {
+  if (GATE_BYPASS_SOURCES.has(raw.source)) return true;
+
+  if (STRONG_CLINICAL_SUBSTRING_TERMS.some((term) => haystack.includes(term))) {
     return true;
   }
   if (CLINICAL_WORD_BOUNDARY_RX.test(haystack)) {
@@ -126,6 +152,11 @@ export function passesMedicalGate(raw: RawLead, extraTerms: string[] = []): bool
     if (!term || isAmbiguousExtraTerm(term)) continue;
     const rx = new RegExp(`\\b${escapeRegex(term)}\\b`, "i");
     if (rx.test(haystack)) return true;
+  }
+
+  if (GENERIC_HEALTHCARE_TERMS.some((term) => haystack.includes(term))) {
+    if (!UNSTRUCTURED_SOURCES.has(raw.source)) return true;
+    return PROCUREMENT_OR_TERRITORY_CONTEXT_RX.test(haystack);
   }
 
   return false;

@@ -1,6 +1,7 @@
 import { z } from "zod";
 import { isUniqueViolation } from "../supabase-errors";
 import { logError, logInfo, logWarn } from "../logger.server";
+import { recordCronRefreshOutcome } from "../refresh.functions";
 import { supabaseAdmin } from "@/integrations/supabase/client.server";
 import { fetchGdelt } from "./gdelt.server";
 import { fetchOpenFda } from "./openfda.server";
@@ -123,6 +124,12 @@ async function runOneSource(
     .insert({ source: src.name })
     .select()
     .single();
+  if (runRow.error) {
+    logWarn("ingest", "Failed to create ingestion_runs row", {
+      source: src.name,
+      error: runRow.error.message,
+    });
+  }
   const runId = runRow.data?.id;
   const enrichedIds: string[] = [];
   try {
@@ -135,7 +142,7 @@ async function runOneSource(
       enrichedTotal += ids.length;
     }
     if (runId) {
-      await supabaseAdmin
+      const { error: updateRunErr } = await supabaseAdmin
         .from("ingestion_runs")
         .update({
           finished_at: new Date().toISOString(),
@@ -145,6 +152,12 @@ async function runOneSource(
           status: "ok",
         })
         .eq("id", runId);
+      if (updateRunErr) {
+        logWarn("ingest", "Failed to update ingestion_runs row on success", {
+          source: src.name,
+          error: updateRunErr.message,
+        });
+      }
     }
     return {
       summary: { source: src.name, fetched: raws.length, inserted, enriched: enrichedTotal },
@@ -155,7 +168,7 @@ async function runOneSource(
     const msg = sanitizeErrorText(rawMsg);
     logError("ingest", "Ingestion failed for source", { source: src.name, error: msg });
     if (runId) {
-      await supabaseAdmin
+      const { error: updateErr } = await supabaseAdmin
         .from("ingestion_runs")
         .update({
           finished_at: new Date().toISOString(),
@@ -163,6 +176,12 @@ async function runOneSource(
           error: msg,
         })
         .eq("id", runId);
+      if (updateErr) {
+        logWarn("ingest", "Failed to update ingestion_runs row on error", {
+          source: src.name,
+          error: updateErr.message,
+        });
+      }
     }
     return {
       summary: { source: src.name, fetched: 0, inserted: 0, enriched: 0, error: msg },
@@ -224,10 +243,142 @@ export async function runIngestion(forUserId?: string): Promise<IngestionSummary
       error: e instanceof Error ? e.message : String(e),
     });
   }
+  const sourcesOk = summaries.filter((s) => !s.error).length;
+  const sourcesFailed = summaries.filter((s) => Boolean(s.error)).length;
+  const recordsScanned = summaries.reduce((acc, s) => acc + s.fetched, 0);
+  const recordsUpdated = summaries.reduce((acc, s) => acc + s.inserted, 0);
+  const firstError = summaries.find((s) => s.error)?.error;
+  await recordCronRefreshOutcome({
+    ok: sourcesOk > 0 || sourcesFailed === 0,
+    trigger: "cron",
+    recordsScanned,
+    recordsUpdated,
+    sourcesOk,
+    sourcesFailed,
+    ...(firstError ? { errorMessage: firstError } : {}),
+  });
   return summaries;
 }
 
-async function persistRaws(raws: RawLead[]): Promise<number> {
+const TRACKING_QUERY_PARAMS = new Set([
+  "utm_source",
+  "utm_medium",
+  "utm_campaign",
+  "utm_term",
+  "utm_content",
+  "fbclid",
+  "gclid",
+]);
+
+/** Normalize a lead title for semantic duplicate detection across sources/runs. */
+export function normalizeLeadTitle(title: string): string {
+  return title
+    .toLowerCase()
+    .replace(/[^a-z0-9\s]/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+/** Normalize a source URL for cross-source deduplication (strips tracking params and trailing slash). */
+export function normalizeSourceUrl(url: string | null | undefined): string | null {
+  if (!url) return null;
+  const trimmed = url.trim();
+  if (!trimmed) return null;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return null;
+    for (const key of Array.from(parsed.searchParams.keys())) {
+      if (TRACKING_QUERY_PARAMS.has(key.toLowerCase())) {
+        parsed.searchParams.delete(key);
+      }
+    }
+    parsed.hash = "";
+    const normalizedPath = parsed.pathname.replace(/\/+$/, "") || "/";
+    return `${parsed.protocol}//${parsed.host.toLowerCase()}${normalizedPath}${parsed.search}`;
+  } catch {
+    return null;
+  }
+}
+
+/** Normalize and clamp `date_discovered` to a valid ISO timestamp no later than `nowMs`. */
+export function normalizeDiscoveredIso(
+  rawDate: string | null | undefined,
+  nowMs = Date.now(),
+): string {
+  if (!rawDate) return new Date(nowMs).toISOString();
+  const parsedMs = Date.parse(rawDate);
+  if (Number.isNaN(parsedMs)) return new Date(nowMs).toISOString();
+  const maxAllowedMs = nowMs + 5 * 60 * 1000;
+  return new Date(parsedMs > maxAllowedMs ? nowMs : parsedMs).toISOString();
+}
+
+/** Deduplicate a batch of raw leads by `(source, source_external_id)`, normalized URL, and normalized title. */
+export function dedupeRawBatch(raws: RawLead[], nowMs = Date.now()): RawLead[] {
+  const seenExternalIds = new Set<string>();
+  const seenUrls = new Set<string>();
+  const seenTitles = new Set<string>();
+  const deduped: RawLead[] = [];
+
+  for (const r of raws) {
+    const extKey = `${r.source}::${r.source_external_id}`;
+    if (seenExternalIds.has(extKey)) continue;
+
+    const normUrl = normalizeSourceUrl(r.source_url);
+    if (normUrl && seenUrls.has(normUrl)) continue;
+
+    const normTitle = normalizeLeadTitle(r.title);
+    if (normTitle.length >= 15 && seenTitles.has(normTitle)) continue;
+
+    seenExternalIds.add(extKey);
+    if (normUrl) seenUrls.add(normUrl);
+    if (normTitle.length >= 15) seenTitles.add(normTitle);
+
+    deduped.push({
+      ...r,
+      date_discovered: normalizeDiscoveredIso(r.date_discovered, nowMs),
+    });
+  }
+  return deduped;
+}
+
+/**
+ * Determine whether an incoming lead has meaningful content updates compared to an existing row.
+ * Ignores timestamp-only churn from static connectors that stamp `new Date()` on unchanged items.
+ */
+export function hasMeaningfulLeadChange(
+  existing: {
+    title: string;
+    summary: string | null;
+    source_url: string | null;
+    date_discovered: string;
+  },
+  incoming: RawLead,
+): boolean {
+  const titleChanged =
+    normalizeLeadTitle(existing.title) !== normalizeLeadTitle(incoming.title.slice(0, 500));
+  const incomingSummary = incoming.raw_text.slice(0, 600).trim();
+  const existingSummary = (existing.summary ?? "").trim();
+  const summaryChanged = incomingSummary.length > 0 && incomingSummary !== existingSummary;
+  const existingUrl = normalizeSourceUrl(existing.source_url);
+  const incomingUrl = normalizeSourceUrl(incoming.source_url);
+  const urlChanged = Boolean(incomingUrl && incomingUrl !== existingUrl);
+
+  return titleChanged || summaryChanged || urlChanged;
+}
+
+const RECENT_DEDUPE_WINDOW_MS = 60 * 24 * 60 * 60 * 1000;
+
+interface ExistingLeadRecord {
+  id: string;
+  source: string;
+  source_external_id: string;
+  source_url: string | null;
+  title: string;
+  summary: string | null;
+  date_discovered: string;
+}
+
+export async function persistRaws(raws: RawLead[]): Promise<number> {
   if (raws.length === 0) return 0;
   // Load active vendor/product/focus terms to extend the gate with project-specific signals.
   let extraTerms: string[] = [];
@@ -241,13 +392,112 @@ async function persistRaws(raws: RawLead[]): Promise<number> {
     });
   }
 
-  let inserted = 0;
   let gated = 0;
+  const passing: RawLead[] = [];
   for (const r of raws) {
     if (!passesMedicalGate(r, extraTerms)) {
       gated++;
       continue;
     }
+    passing.push(r);
+  }
+
+  const dedupedBatch = dedupeRawBatch(passing);
+  const batchDupes = passing.length - dedupedBatch.length;
+
+  // Fetch existing rows by (source, source_external_id) for this batch so we can
+  // skip unchanged leads and selectively refresh meaningfully updated ones.
+  const existingByKey = new Map<string, ExistingLeadRecord>();
+  const bySource = new Map<string, string[]>();
+  for (const r of dedupedBatch) {
+    const list = bySource.get(r.source) ?? [];
+    list.push(r.source_external_id);
+    bySource.set(r.source, list);
+  }
+
+  for (const [source, extIds] of bySource.entries()) {
+    const { data: existingRows, error: existingErr } = await supabaseAdmin
+      .from("leads")
+      .select("id, source, source_external_id, source_url, title, summary, date_discovered")
+      .eq("source", source)
+      .in("source_external_id", extIds);
+    if (existingErr) {
+      logWarn("ingest", "Failed to query existing leads for dedupe", {
+        source,
+        error: existingErr.message,
+      });
+      continue;
+    }
+    for (const row of (existingRows ?? []) as ExistingLeadRecord[]) {
+      existingByKey.set(`${row.source}::${row.source_external_id}`, row);
+    }
+  }
+
+  // Cross-source dedupe against recent leads by normalized URL and normalized title.
+  const recentUrls = new Set<string>();
+  const recentTitles = new Set<string>();
+  const recentCutoffIso = new Date(Date.now() - RECENT_DEDUPE_WINDOW_MS).toISOString();
+  const { data: recentRows, error: recentErr } = await supabaseAdmin
+    .from("leads")
+    .select("source_url, title")
+    .gte("date_ingested", recentCutoffIso)
+    .limit(1000);
+  if (recentErr) {
+    logWarn("ingest", "Failed to query recent leads for cross-source dedupe", {
+      error: recentErr.message,
+    });
+  } else {
+    for (const row of recentRows ?? []) {
+      const u = normalizeSourceUrl(row.source_url);
+      if (u) recentUrls.add(u);
+      const t = normalizeLeadTitle(row.title ?? "");
+      if (t.length >= 15) recentTitles.add(t);
+    }
+  }
+
+  let inserted = 0;
+  let updated = 0;
+  let skippedDupes = 0;
+
+  for (const r of dedupedBatch) {
+    const key = `${r.source}::${r.source_external_id}`;
+    const existing = existingByKey.get(key);
+    if (existing) {
+      if (!hasMeaningfulLeadChange(existing, r)) {
+        skippedDupes++;
+        continue;
+      }
+      const { error: updateErr } = await supabaseAdmin
+        .from("leads")
+        .update({
+          source_url: r.source_url,
+          title: r.title.slice(0, 500),
+          summary: r.raw_text.slice(0, 600),
+          raw_payload: r.raw_payload as never,
+          source_contacts: (r.source_contacts ?? null) as never,
+          date_discovered: r.date_discovered,
+          enriched: false,
+        })
+        .eq("id", existing.id);
+      if (updateErr) {
+        logWarn("ingest", "Failed to update changed lead", {
+          source: r.source,
+          leadId: existing.id,
+          error: updateErr.message,
+        });
+      } else {
+        updated++;
+      }
+      continue;
+    }
+
+    const normUrl = normalizeSourceUrl(r.source_url);
+    const normTitle = normalizeLeadTitle(r.title);
+    if ((normUrl && recentUrls.has(normUrl)) || (normTitle.length >= 15 && recentTitles.has(normTitle))) {
+      skippedDupes++;
+      continue;
+    }
+
     const { error } = await supabaseAdmin.from("leads").insert({
       source: r.source,
       source_external_id: r.source_external_id,
@@ -257,21 +507,32 @@ async function persistRaws(raws: RawLead[]): Promise<number> {
       raw_payload: r.raw_payload as never,
       source_contacts: (r.source_contacts ?? null) as never,
       date_discovered: r.date_discovered,
+      date_ingested: new Date().toISOString(),
       confidence: 0,
       enriched: false,
     });
-    if (!error) inserted++;
-    else if (!isUniqueViolation(error)) {
+    if (!error) {
+      inserted++;
+      if (normUrl) recentUrls.add(normUrl);
+      if (normTitle.length >= 15) recentTitles.add(normTitle);
+    } else if (isUniqueViolation(error)) {
+      skippedDupes++;
+    } else {
       logWarn("ingest", "Failed to insert raw lead", {
         source: r.source,
         error: error.message,
       });
     }
   }
-  if (gated > 0) {
-    logInfo("ingest", "Medical gate filtered non-medical items", {
-      dropped: gated,
+
+  if (gated > 0 || batchDupes > 0 || skippedDupes > 0 || updated > 0) {
+    logInfo("ingest", "Lead persistence summary", {
       total: raws.length,
+      gated,
+      batchDupes,
+      skippedDupes,
+      updated,
+      inserted,
     });
   }
   return inserted;
@@ -291,7 +552,7 @@ const storedLeadContactsSchema = z.array(
 );
 
 async function enrichPending(source: string): Promise<string[]> {
-  const { data: pending } = await supabaseAdmin
+  const { data: pending, error: pendingError } = await supabaseAdmin
     .from("leads")
     .select(
       "id, source, source_external_id, source_url, title, summary, raw_payload, source_contacts, date_discovered",
@@ -301,6 +562,13 @@ async function enrichPending(source: string): Promise<string[]> {
     .order("date_ingested", { ascending: false })
     .order("date_discovered", { ascending: false })
     .limit(65);
+  if (pendingError) {
+    logWarn("ingest", "Failed to query pending leads for enrichment", {
+      source,
+      error: pendingError.message,
+    });
+    return [];
+  }
   if (!pending || pending.length === 0) return [];
 
   const qualifiedIds: string[] = [];
@@ -354,7 +622,7 @@ async function enrichPending(source: string): Promise<string[]> {
         keywords: enriched.entities.keywords,
       };
 
-      await supabaseAdmin
+      const { error: leadUpdateErr } = await supabaseAdmin
         .from("leads")
         .update({
           summary: enriched.summary,
@@ -374,6 +642,13 @@ async function enrichPending(source: string): Promise<string[]> {
           enriched: true,
         })
         .eq("id", row.id);
+      if (leadUpdateErr) {
+        logWarn("ingest", "Failed to persist enriched lead update", {
+          leadId: row.id,
+          error: leadUpdateErr.message,
+        });
+        continue;
+      }
       if (enriched.confidence >= 35) {
         qualifiedIds.push(row.id);
       }
@@ -417,6 +692,18 @@ async function enrichPending(source: string): Promise<string[]> {
         leadId: row.id,
         error: e instanceof Error ? e.message : String(e),
       });
+      // Mark as enriched with 0 confidence so a single malformed row cannot stall
+      // the 65-item enrichment queue on every subsequent run.
+      const { error: failMarkErr } = await supabaseAdmin
+        .from("leads")
+        .update({ enriched: true, confidence: 0 })
+        .eq("id", row.id);
+      if (failMarkErr) {
+        logWarn("ingest", "Failed to mark errored lead as enriched", {
+          leadId: row.id,
+          error: failMarkErr.message,
+        });
+      }
     }
   }
   return qualifiedIds;
@@ -464,5 +751,11 @@ async function evaluateAlerts(newLeadIds: string[], forUserId?: string) {
     }
   }
   if (toInsert.length === 0) return;
-  await supabaseAdmin.from("alerts").insert(toInsert);
+  const { error: alertErr } = await supabaseAdmin.from("alerts").insert(toInsert);
+  if (alertErr) {
+    logWarn("ingest", "Failed to insert alerts", {
+      count: toInsert.length,
+      error: alertErr.message,
+    });
+  }
 }

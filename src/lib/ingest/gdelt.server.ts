@@ -1,31 +1,50 @@
 import { z } from "zod";
 import { logWarn } from "../logger.server";
-import type { RawLead, LeadSource } from "./types";
+import {
+  getDayOfYearIndex,
+  isWithinRecencyWindow,
+  parseSafeIsoDate,
+  selectRotatedSlice,
+} from "./query-rotation.server";
+import type { LeadSource, RawLead } from "./types";
 
 const BASE = "https://api.gdeltproject.org/api/v2/doc/doc";
 const REQUEST_TIMEOUT_MS = 12_000;
 
-const QUERIES: Array<{ source: LeadSource; query: string }> = [
+const TERRITORY_CLAUSE = '("Texas" OR "Oklahoma" OR "Arkansas" OR "Louisiana")';
+
+const QUERY_POOL: Array<{ source: LeadSource; query: string }> = [
   {
     source: "gdelt",
     query: [
       '("hospital" OR "health system" OR "medical center")',
-      '("capital budget" OR "expansion" OR "fellowship" OR "new wing" OR "ribbon cutting" OR "groundbreaking" OR "imaging center")',
+      '("capital budget" OR "expansion" OR "new wing" OR "ribbon cutting" OR "groundbreaking" OR "imaging center" OR "cath lab")',
+      TERRITORY_CLAUSE,
       "sourcecountry:US",
     ].join(" "),
   },
   {
     source: "gdelt_m_and_a",
     query: [
-      '("acquisition" OR "acquires" OR "manufacturing" OR "offshoring" OR "end of life" OR "EOL" OR "merger")',
-      '("GE Healthcare" OR "Mindray" OR "Samsung" OR "Canon Medical" OR "Siemens Healthineers" OR "SonoSite" OR "Fujifilm")',
+      '("acquisition" OR "acquires" OR "end of life" OR "EOL" OR "recall" OR "merger" OR "contract")',
+      '("GE Healthcare" OR "Mindray" OR "Samsung Medison" OR "Canon Medical" OR "Siemens Healthineers" OR "SonoSite" OR "Fujifilm")',
+      "sourcecountry:US",
     ].join(" "),
   },
   {
     source: "gdelt_va_funding",
     query: [
       '("rural hospital" OR "Veterans Affairs" OR "VA hospital" OR "HRSA grant" OR "capital campaign" OR "modernization")',
-      '("Texas" OR "Oklahoma" OR "Arkansas" OR "Louisiana")',
+      TERRITORY_CLAUSE,
+      "sourcecountry:US",
+    ].join(" "),
+  },
+  {
+    source: "gdelt",
+    query: [
+      '("ultrasound" OR "MRI" OR "CT scanner" OR "radiology" OR "emergency department" OR "critical access")',
+      '("hospital" OR "medical center" OR "health system")',
+      TERRITORY_CLAUSE,
       "sourcecountry:US",
     ].join(" "),
   },
@@ -47,11 +66,15 @@ const gdeltResponseSchema = z.object({
 });
 
 export async function fetchGdelt(
-  opts: { hoursBack?: number; limit?: number } = {},
+  opts: { hoursBack?: number; limit?: number; now?: Date } = {},
 ): Promise<RawLead[]> {
-  const { hoursBack = 24 * 7, limit = 30 } = opts;
+  const { hoursBack = 48, limit = 30, now = new Date() } = opts;
+  const maxAgeDays = Math.max(1, Math.ceil(hoursBack / 24));
+  const queries = selectRotatedSlice(QUERY_POOL, 3, getDayOfYearIndex(now));
+  const seenUrls = new Set<string>();
   const all: RawLead[] = [];
-  for (const { source, query } of QUERIES) {
+
+  for (const { source, query } of queries) {
     try {
       const params = new URLSearchParams({
         query,
@@ -71,6 +94,11 @@ export async function fetchGdelt(
       const parsed = gdeltResponseSchema.parse(JSON.parse(text));
       const rows = parsed.articles ?? [];
       for (const a of rows) {
+        if (a.language && a.language.toLowerCase() !== "english") continue;
+        if (seenUrls.has(a.url)) continue;
+        const parsedDate = parseSafeIsoDate(parseGdeltDate(a.seendate));
+        if (parsedDate && !isWithinRecencyWindow(parsedDate, maxAgeDays, now.getTime())) continue;
+        seenUrls.add(a.url);
         all.push({
           source,
           source_external_id: `${source}:${a.url}`,
@@ -85,7 +113,7 @@ export async function fetchGdelt(
             `Query slice: ${source}`,
             `URL: ${a.url}`,
           ].join("\n"),
-          date_discovered: parseGdeltDate(a.seendate) ?? new Date().toISOString(),
+          date_discovered: parsedDate ?? now.toISOString(),
           raw_payload: a as Record<string, unknown>,
         });
       }

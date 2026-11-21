@@ -1,6 +1,7 @@
 import { z } from "zod";
 import { logWarn } from "../logger.server";
 import { sanitizeErrorText } from "./medical-gate";
+import { getDayOfYearIndex, parseSafeIsoDate, selectRotatedSlice } from "./query-rotation.server";
 import type { LeadContact, RawLead } from "./types";
 
 const USASPENDING_URL = "https://api.usaspending.gov/api/v2/search/spending_by_award/";
@@ -155,16 +156,31 @@ function formatRunwayLabel(endDateIso: string | null | undefined): string {
   return `Q4 2026 Buying Window (through ${monthLabel} ${year})`;
 }
 
+const RHT_GRANT_KEYWORDS = [
+  "rural health",
+  "critical access hospital",
+  "rural hospital",
+  "telehealth",
+  "maternal health",
+  "Rural Health Transformation",
+  "diagnostic imaging",
+  "emergency medical",
+] as const;
+
 export async function fetchRuralFederalGrants(
   opts: {
     daysBack?: number;
     limit?: number;
+    page?: number;
+    now?: Date;
   } = {},
 ): Promise<RawLead[]> {
-  const { limit = 25 } = opts;
-  // Query federal grant awards whose period of performance is active in the current and upcoming fiscal quarters
-  const startDate = "2024-01-01";
-  const endDate = "2026-12-31";
+  const { daysBack = 365, limit = 25, page = 1, now = new Date() } = opts;
+  const dayIndex = getDayOfYearIndex(now);
+  const startDate = new Date(now.getTime() - daysBack * 86400_000).toISOString().slice(0, 10);
+  const endDate = new Date(now.getTime() + 365 * 86400_000).toISOString().slice(0, 10);
+  const todayIso = now.toISOString().slice(0, 10);
+  const rotatedKeywords = selectRotatedSlice(RHT_GRANT_KEYWORDS, 5, dayIndex);
 
   const response = await fetch(USASPENDING_URL, {
     method: "POST",
@@ -192,14 +208,7 @@ export async function fetchRuralFederalGrants(
         agencies: [
           { type: "awarding", tier: "toptier", name: "Department of Health and Human Services" },
         ],
-        keywords: [
-          "rural health",
-          "critical access hospital",
-          "rural hospital",
-          "telehealth",
-          "maternal health",
-          "Rural Health Transformation",
-        ],
+        keywords: rotatedKeywords,
         place_of_performance_locations: TERRITORY_STATES.map((state) => ({
           country: "USA",
           state,
@@ -207,7 +216,7 @@ export async function fetchRuralFederalGrants(
         time_period: [{ start_date: startDate, end_date: endDate }],
       },
       limit: Math.min(Math.max(limit, 10), 40),
-      page: 1,
+      page,
       sort: "Start Date",
       order: "desc",
     }),
@@ -234,8 +243,8 @@ export async function fetchRuralFederalGrants(
     if (NON_HEALTHCARE_RECIPIENT_RX.test(`${recipient} ${description}`)) continue;
     if (amount > 0 && amount < 75_000) continue;
 
-    // Filter out grants whose period of performance expired before current quarter (2026-10-01)
-    if (endDateStr && endDateStr < "2026-10-01") continue;
+    // Filter out grants whose period of performance has already expired
+    if (endDateStr && endDateStr < todayIso) continue;
 
     const internalId = (row.generated_internal_id ?? row["Award ID"] ?? "").trim();
     if (!internalId) continue;
@@ -272,7 +281,7 @@ export async function fetchRuralFederalGrants(
         `Grant Scope: ${description}`,
         `Philips Fit: ${pitch}`,
       ].join("\n"),
-      date_discovered: new Date().toISOString(),
+      date_discovered: parseSafeIsoDate(row["Start Date"]) ?? now.toISOString(),
       raw_payload: row as Record<string, unknown>,
     });
   }
@@ -280,7 +289,18 @@ export async function fetchRuralFederalGrants(
   return leads;
 }
 
-export async function fetchRuralGrantsGovOpportunities(limit = 6): Promise<RawLead[]> {
+const GRANTS_GOV_KEYWORDS = [
+  '"rural health" "hospital"',
+  '"critical access hospital"',
+  '"telehealth" "rural"',
+  '"maternal health" "rural"',
+] as const;
+
+export async function fetchRuralGrantsGovOpportunities(
+  limit = 6,
+  now: Date = new Date(),
+): Promise<RawLead[]> {
+  const [keyword] = selectRotatedSlice(GRANTS_GOV_KEYWORDS, 1, getDayOfYearIndex(now));
   const response = await fetch(GRANTS_GOV_URL, {
     method: "POST",
     headers: {
@@ -289,8 +309,9 @@ export async function fetchRuralGrantsGovOpportunities(limit = 6): Promise<RawLe
       "User-Agent": USER_AGENT,
     },
     body: JSON.stringify({
-      keyword: '"rural health" "hospital"',
+      keyword,
       oppStatuses: "forecasted|posted",
+      sortBy: "openDate|desc",
       rows: limit,
     }),
     signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
@@ -326,15 +347,20 @@ export async function fetchRuralGrantsGovOpportunities(limit = 6): Promise<RawLe
           `Buying Signal: High — Live federal grant opportunity closing in current or upcoming quarter; strategic positioning window for Philips imaging and telemetry in hospital grant budgets.`,
           `Philips Fit: Position BlueSeal Mobile 1.5T MRI, CT 5300, ROCC, eICU, Avalon/Lumify, and EarlyVue VS30 in TX/OK/AR/LA hospital grant budgets before close date.`,
         ].join("\n"),
-        date_discovered: new Date().toISOString(),
+        date_discovered: parseSafeIsoDate(hit.openDate) ?? now.toISOString(),
         raw_payload: hit as Record<string, unknown>,
       };
     });
 }
 
-async function fetchCahsForState(stateCode: string, perState: number): Promise<RawLead[]> {
+async function fetchCahsForState(
+  stateCode: string,
+  perState: number,
+  offset: number,
+): Promise<RawLead[]> {
   const params = new URLSearchParams({
     limit: String(perState),
+    offset: String(offset),
     "conditions[0][property]": "state",
     "conditions[0][value]": stateCode,
     "conditions[0][operator]": "=",
@@ -417,14 +443,17 @@ export async function fetchRuralRht(
   opts: {
     grantLimit?: number;
     cahPerState?: number;
+    now?: Date;
   } = {},
 ): Promise<RawLead[]> {
-  const { grantLimit = 25, cahPerState = 12 } = opts;
+  const { grantLimit = 25, cahPerState = 12, now = new Date() } = opts;
+  const dayIndex = getDayOfYearIndex(now);
+  const cahOffset = (dayIndex % 5) * cahPerState;
 
   const [grantsSettled, ffoSettled, ...cahSettled] = await Promise.allSettled([
-    fetchRuralFederalGrants({ limit: grantLimit }),
-    fetchRuralGrantsGovOpportunities(5),
-    ...TERRITORY_STATES.map((st) => fetchCahsForState(st, cahPerState)),
+    fetchRuralFederalGrants({ limit: grantLimit, now }),
+    fetchRuralGrantsGovOpportunities(5, now),
+    ...TERRITORY_STATES.map((st) => fetchCahsForState(st, cahPerState, cahOffset)),
   ]);
 
   const combined: RawLead[] = [];
