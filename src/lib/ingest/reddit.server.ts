@@ -49,16 +49,16 @@ export async function fetchReddit(
   );
   const subs = selectRotatedSlice(SUBS_POOL, SUBS_PER_RUN, getDayOfYearIndex(now));
 
-  const results: RawLead[] = [];
-  for (const sub of subs) {
-    try {
+  const settled = await Promise.allSettled(
+    subs.map(async (sub): Promise<RawLead[]> => {
       const response = await fetch(`https://www.reddit.com/r/${sub}/new.json?limit=${perSub}`, {
         headers: { "User-Agent": UA, Accept: "application/json" },
-        signal: AbortSignal.timeout(7_000),
+        signal: AbortSignal.timeout(6_000),
       });
-      if (!response.ok) continue;
+      if (!response.ok) return [];
       const json = (await response.json()) as RedditListing;
       const posts = (json.data?.children ?? []).map((c) => c.data).filter(Boolean) as RedditPost[];
+      const subLeads: RawLead[] = [];
       for (const p of posts) {
         const createdIso = new Date(p.created_utc * 1000).toISOString();
         if (!isWithinRecencyWindow(createdIso, maxAgeDays, now.getTime())) continue;
@@ -66,7 +66,7 @@ export async function fetchReddit(
         const hits = matchesAnyKeyword(haystack, matchTerms);
         if (hits.length === 0) continue;
         const permalink = `https://www.reddit.com${p.permalink}`;
-        results.push({
+        subLeads.push({
           source: "reddit",
           source_external_id: `reddit:${p.id}`,
           source_url: permalink,
@@ -88,10 +88,19 @@ export async function fetchReddit(
           raw_payload: p as unknown as Record<string, unknown>,
         });
       }
-    } catch (e) {
+      return subLeads;
+    }),
+  );
+
+  const results: RawLead[] = [];
+  for (let i = 0; i < settled.length; i++) {
+    const outcome = settled[i];
+    if (outcome.status === "fulfilled") {
+      results.push(...outcome.value);
+    } else {
       logWarn("ingest.reddit", "Reddit subreddit fetch failed", {
-        subreddit: sub,
-        error: e instanceof Error ? e.message : String(e),
+        subreddit: subs[i],
+        error: outcome.reason instanceof Error ? outcome.reason.message : String(outcome.reason),
       });
     }
   }

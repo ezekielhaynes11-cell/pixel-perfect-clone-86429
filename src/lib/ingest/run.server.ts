@@ -85,19 +85,20 @@ function buildSources(): SourceSpec[] {
       sourceFilter: ["cms_open_payments"],
       fn: async () => {
         const states = ["OK", "AR", "LA", "TX"];
-        const all: RawLead[] = [];
-        for (const s of states) {
-          try {
-            const rows = await fetchCmsOpenPayments({ territoryState: s });
-            all.push(...rows);
-          } catch (e) {
-            logWarn("ingest.cms_open_payments", "CMS Open Payments state fetch failed", {
-              state: s,
-              error: e instanceof Error ? e.message : String(e),
-            });
-          }
-        }
-        return all;
+        const settled = await Promise.allSettled(
+          states.map(async (s) => {
+            try {
+              return await fetchCmsOpenPayments({ territoryState: s });
+            } catch (e) {
+              logWarn("ingest.cms_open_payments", "CMS Open Payments state fetch failed", {
+                state: s,
+                error: e instanceof Error ? e.message : String(e),
+              });
+              return [] as RawLead[];
+            }
+          }),
+        );
+        return settled.flatMap((res) => (res.status === "fulfilled" ? res.value : []));
       },
     },
   ];
@@ -116,8 +117,17 @@ export const INGESTION_SOURCE_NAMES = [
 ] as const;
 export type IngestionSourceName = (typeof INGESTION_SOURCE_NAMES)[number];
 
+interface RunOneSourceOptions {
+  enrichLimit?: number;
+  deadlineMs?: number;
+}
+
+const PER_SOURCE_HTTP_ENRICH_LIMIT = 12;
+const PER_SOURCE_HTTP_DEADLINE_MS = 22_000;
+
 async function runOneSource(
   src: SourceSpec,
+  opts: RunOneSourceOptions = {},
 ): Promise<{ summary: IngestionSummary; enrichedIds: string[] }> {
   const runRow = await supabaseAdmin
     .from("ingestion_runs")
@@ -137,7 +147,14 @@ async function runOneSource(
     const inserted = await persistRaws(raws);
     let enrichedTotal = 0;
     for (const s of src.sourceFilter) {
-      const ids = await enrichPending(s);
+      if (opts.deadlineMs && Date.now() >= opts.deadlineMs) {
+        logWarn("ingest", "Skipping remaining enrichment due to request deadline", {
+          source: src.name,
+          subSource: s,
+        });
+        break;
+      }
+      const ids = await enrichPending(s, opts);
       enrichedIds.push(...ids);
       enrichedTotal += ids.length;
     }
@@ -196,7 +213,10 @@ export async function runIngestionForSource(
 ): Promise<IngestionSummary> {
   const src = buildSources().find((s) => s.name === name);
   if (!src) throw new Error(`Unknown ingestion source: ${name}`);
-  const { summary, enrichedIds } = await runOneSource(src);
+  const { summary, enrichedIds } = await runOneSource(src, {
+    enrichLimit: PER_SOURCE_HTTP_ENRICH_LIMIT,
+    deadlineMs: Date.now() + PER_SOURCE_HTTP_DEADLINE_MS,
+  });
   if (enrichedIds.length > 0) {
     try {
       await evaluateAlerts(enrichedIds, forUserId);
@@ -206,14 +226,6 @@ export async function runIngestionForSource(
         error: e instanceof Error ? e.message : String(e),
       });
     }
-  }
-  try {
-    await backfillApolloForLinkedPhysicians({ limit: 25 });
-  } catch (e) {
-    logWarn("ingest", "Apollo backfill failed", {
-      source: name,
-      error: e instanceof Error ? e.message : String(e),
-    });
   }
   return summary;
 }
@@ -404,6 +416,19 @@ export async function persistRaws(raws: RawLead[]): Promise<number> {
 
   const dedupedBatch = dedupeRawBatch(passing);
   const batchDupes = passing.length - dedupedBatch.length;
+  if (dedupedBatch.length === 0) {
+    if (gated > 0) {
+      logInfo("ingest", "Lead persistence summary", {
+        total: raws.length,
+        gated,
+        batchDupes: 0,
+        skippedDupes: 0,
+        updated: 0,
+        inserted: 0,
+      });
+    }
+    return 0;
+  }
 
   // Fetch existing rows by (source, source_external_id) for this batch so we can
   // skip unchanged leads and selectively refresh meaningfully updated ones.
@@ -434,24 +459,30 @@ export async function persistRaws(raws: RawLead[]): Promise<number> {
   }
 
   // Cross-source dedupe against recent leads by normalized URL and normalized title.
+  // Skip this query entirely if every item in the batch already exists by external id.
   const recentUrls = new Set<string>();
   const recentTitles = new Set<string>();
-  const recentCutoffIso = new Date(Date.now() - RECENT_DEDUPE_WINDOW_MS).toISOString();
-  const { data: recentRows, error: recentErr } = await supabaseAdmin
-    .from("leads")
-    .select("source_url, title")
-    .gte("date_ingested", recentCutoffIso)
-    .limit(1000);
-  if (recentErr) {
-    logWarn("ingest", "Failed to query recent leads for cross-source dedupe", {
-      error: recentErr.message,
-    });
-  } else {
-    for (const row of recentRows ?? []) {
-      const u = normalizeSourceUrl(row.source_url);
-      if (u) recentUrls.add(u);
-      const t = normalizeLeadTitle(row.title ?? "");
-      if (t.length >= 15) recentTitles.add(t);
+  const hasPotentialInserts = dedupedBatch.some(
+    (r) => !existingByKey.has(`${r.source}::${r.source_external_id}`),
+  );
+  if (hasPotentialInserts) {
+    const recentCutoffIso = new Date(Date.now() - RECENT_DEDUPE_WINDOW_MS).toISOString();
+    const { data: recentRows, error: recentErr } = await supabaseAdmin
+      .from("leads")
+      .select("source_url, title")
+      .gte("date_ingested", recentCutoffIso)
+      .limit(300);
+    if (recentErr) {
+      logWarn("ingest", "Failed to query recent leads for cross-source dedupe", {
+        error: recentErr.message,
+      });
+    } else {
+      for (const row of recentRows ?? []) {
+        const u = normalizeSourceUrl(row.source_url);
+        if (u) recentUrls.add(u);
+        const t = normalizeLeadTitle(row.title ?? "");
+        if (t.length >= 15) recentTitles.add(t);
+      }
     }
   }
 
@@ -551,7 +582,11 @@ const storedLeadContactsSchema = z.array(
   }),
 );
 
-async function enrichPending(source: string): Promise<string[]> {
+async function enrichPending(
+  source: string,
+  opts: RunOneSourceOptions = {},
+): Promise<string[]> {
+  const limit = opts.enrichLimit ?? 65;
   const { data: pending, error: pendingError } = await supabaseAdmin
     .from("leads")
     .select(
@@ -561,7 +596,7 @@ async function enrichPending(source: string): Promise<string[]> {
     .eq("enriched", false)
     .order("date_ingested", { ascending: false })
     .order("date_discovered", { ascending: false })
-    .limit(65);
+    .limit(limit);
   if (pendingError) {
     logWarn("ingest", "Failed to query pending leads for enrichment", {
       source,
@@ -573,6 +608,14 @@ async function enrichPending(source: string): Promise<string[]> {
 
   const qualifiedIds: string[] = [];
   for (const row of pending) {
+    if (opts.deadlineMs && Date.now() >= opts.deadlineMs) {
+      logWarn("ingest", "Enrichment batch stopped at deadline; remaining rows deferred", {
+        source,
+        enrichedSoFar: qualifiedIds.length,
+        pendingTotal: pending.length,
+      });
+      break;
+    }
     try {
       const parsedContacts = storedLeadContactsSchema.safeParse(row.source_contacts);
       const existingContacts = parsedContacts.success ? parsedContacts.data : undefined;

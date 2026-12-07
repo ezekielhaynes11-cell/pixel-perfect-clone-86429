@@ -102,9 +102,11 @@ function mapNppesToContact(r: NppesResult): PhysicianContact | null {
   };
 }
 
+const NPPES_TIMEOUT_MS = 6_000;
+
 async function fetchByNpi(npi: string): Promise<PhysicianContact | null> {
   const url = `${NPPES_URL}&number=${encodeURIComponent(npi)}`;
-  const res = await fetch(url);
+  const res = await fetch(url, { signal: AbortSignal.timeout(NPPES_TIMEOUT_MS) });
   if (!res.ok) return null;
   const json = (await res.json().catch(() => ({}))) as { results?: NppesResult[] };
   const r = json.results?.[0];
@@ -124,7 +126,7 @@ async function fetchByName(
   });
   if (state) params.set("state", state.toUpperCase());
   const url = `https://npiregistry.cms.hhs.gov/api/?${params.toString()}`;
-  const res = await fetch(url);
+  const res = await fetch(url, { signal: AbortSignal.timeout(NPPES_TIMEOUT_MS) });
   if (!res.ok) return null;
   const json = (await res.json().catch(() => ({}))) as { results?: NppesResult[] };
   // If multiple matches and no state filter, take the top result but mark low confidence upstream.

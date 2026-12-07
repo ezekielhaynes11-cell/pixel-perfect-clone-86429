@@ -8,6 +8,17 @@ const FALLBACK_SUPABASE_URL = "https://apaelmfluoqonmskcxjr.supabase.co";
 const FALLBACK_SUPABASE_SERVICE_ROLE_KEY =
   "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6ImFwYWVsbWZsdW9xb25tc2tjeGpyIiwicm9sZSI6InNlcnZpY2Vfcm9sZSIsImlhdCI6MTc3ODg4OTU4OSwiZXhwIjoyMDk0NDY1NTg5fQ.SzXSA_I-Brpt15PBBkNzYn7AFuye0SMAMW113MY6jNA";
 
+const SUPABASE_FETCH_TIMEOUT_MS = 12_000;
+
+function fetchWithTimeout(input: RequestInfo | URL, init?: RequestInit): Promise<Response> {
+  const timeoutSignal = AbortSignal.timeout(SUPABASE_FETCH_TIMEOUT_MS);
+  const signal =
+    init?.signal && typeof AbortSignal.any === "function"
+      ? AbortSignal.any([init.signal, timeoutSignal])
+      : (init?.signal ?? timeoutSignal);
+  return fetch(input, { ...init, signal });
+}
+
 function createSupabaseAdminClient() {
   const SUPABASE_URL = process.env.SUPABASE_URL || FALLBACK_SUPABASE_URL;
   const SUPABASE_SERVICE_ROLE_KEY =
@@ -28,6 +39,9 @@ function createSupabaseAdminClient() {
       storage: undefined,
       persistSession: false,
       autoRefreshToken: false,
+    },
+    global: {
+      fetch: fetchWithTimeout,
     },
   });
 }

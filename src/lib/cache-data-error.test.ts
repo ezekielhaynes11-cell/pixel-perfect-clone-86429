@@ -89,6 +89,13 @@ describe("Restructure Cache Data Error System", () => {
 
     expect(
       shouldAutoHealRefreshState(
+        { status: "running", updated_at: null, last_attempted_at: null, error_message: null },
+        now,
+      ),
+    ).toBe(true);
+
+    expect(
+      shouldAutoHealRefreshState(
         {
           status: "failed",
           updated_at: new Date(now - 5_000).toISOString(),

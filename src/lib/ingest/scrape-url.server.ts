@@ -93,6 +93,7 @@ export async function scrapeUrlForAccount(args: {
 
   const aiRes = await fetch(GATEWAY_URL, {
     method: "POST",
+    signal: AbortSignal.timeout(12_000),
     headers: { Authorization: `Bearer ${apiKey}`, "Content-Type": "application/json" },
     body: JSON.stringify({
       model: "google/gemini-2.5-flash",

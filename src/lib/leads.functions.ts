@@ -215,11 +215,9 @@ export const triggerIngestion = createServerFn({ method: "POST" }).handler(async
 export const triggerIngestionForSource = createServerFn({ method: "POST" })
   .inputValidator((input) => z.object({ source: z.enum(INGESTION_SOURCE_NAMES) }).parse(input))
   .handler(async ({ data }) => {
-    const summary = await runIngestionForSource(data.source as IngestionSourceName, OWNER_ID);
-    if (summary.enriched > 0 || summary.inserted > 0) {
-      await backfillRecentLeadContacts(6);
-    }
-    return summary;
+    // Contact waterfall backfill runs in batch/cron (`triggerIngestion` / `batchEnrichContacts`)
+    // rather than inside each concurrent per-source HTTP request so Worker subrequests stay bounded.
+    return await runIngestionForSource(data.source as IngestionSourceName, OWNER_ID);
   });
 
 export const listLeadActions = createServerFn({ method: "GET" }).handler(async () => {
@@ -1434,32 +1432,51 @@ export const batchEnrichContacts = createServerFn({ method: "POST" })
   });
 
 export const getEnrichedContactCount = createServerFn({ method: "GET" }).handler(async () => {
-  const [enrichRes, physRes] = await Promise.all([
-    supabaseAdmin
-      .from("contact_enrichment")
-      .select("lead_id")
-      .eq("status", "found")
-      .not("name", "is", null)
-      .or("phone.not.is.null,email.not.is.null"),
-    supabaseAdmin
-      .from("lead_physicians")
-      .select("lead_id, physician_contacts!inner(full_name, practice_phone, email)"),
-  ]);
-  type PhysRow = {
-    lead_id: string;
-    physician_contacts: {
-      full_name: string | null;
-      practice_phone: string | null;
-      email: string | null;
+  try {
+    const [enrichRes, physRes] = await Promise.all([
+      supabaseAdmin
+        .from("contact_enrichment")
+        .select("lead_id")
+        .eq("status", "found")
+        .not("name", "is", null)
+        .or("phone.not.is.null,email.not.is.null")
+        .limit(2000),
+      supabaseAdmin
+        .from("lead_physicians")
+        .select("lead_id, physician_contacts!inner(full_name, practice_phone, email)")
+        .limit(2000),
+    ]);
+    if (enrichRes.error) {
+      logWarn("contacts.count", "Failed to query contact_enrichment count", {
+        error: enrichRes.error.message,
+      });
+    }
+    if (physRes.error) {
+      logWarn("contacts.count", "Failed to query lead_physicians count", {
+        error: physRes.error.message,
+      });
+    }
+    type PhysRow = {
+      lead_id: string;
+      physician_contacts: {
+        full_name: string | null;
+        practice_phone: string | null;
+        email: string | null;
+      };
     };
-  };
-  const physIds = ((physRes.data ?? []) as unknown as PhysRow[])
-    .filter(
-      (r) =>
-        r.physician_contacts.full_name &&
-        (r.physician_contacts.practice_phone || r.physician_contacts.email),
-    )
-    .map((r) => r.lead_id);
-  const ids = new Set([...(enrichRes.data ?? []).map((r) => r.lead_id), ...physIds]);
-  return { count: ids.size };
+    const physIds = ((physRes.data ?? []) as unknown as PhysRow[])
+      .filter(
+        (r) =>
+          r.physician_contacts.full_name &&
+          (r.physician_contacts.practice_phone || r.physician_contacts.email),
+      )
+      .map((r) => r.lead_id);
+    const ids = new Set([...(enrichRes.data ?? []).map((r) => r.lead_id), ...physIds]);
+    return { count: ids.size };
+  } catch (err) {
+    logWarn("contacts.count", "Exception in getEnrichedContactCount", {
+      error: err instanceof Error ? err.message : String(err),
+    });
+    return { count: 0 };
+  }
 });

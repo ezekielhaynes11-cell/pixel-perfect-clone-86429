@@ -207,11 +207,33 @@ function Dashboard() {
     return map;
   }, [physiciansQ.data]);
 
+const INGEST_SOURCE_TIMEOUT_MS = 35_000;
+const REFRESH_LOCK_TIMEOUT_MS = 10_000;
+const INGEST_BATCH_CONCURRENCY = 3;
+
+async function withClientTimeout<T>(promise: Promise<T>, ms: number, label: string): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error(`${label} timed out after ${ms}ms`)), ms);
+      }),
+    ]);
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
+}
+
   const ingest = useMutation({
     mutationFn: async (trigger: "manual" | "auto" = "manual") => {
       // Claim the server-side lock first: prevents concurrent runs across tabs
       // and records the attempt even if the run later fails.
-      const claim = await startRefresh({ data: { trigger } });
+      const claim = await withClientTimeout(
+        startRefresh({ data: { trigger } }),
+        REFRESH_LOCK_TIMEOUT_MS,
+        "beginRefresh",
+      );
       if (claim?.alreadyRunning) {
         return {
           surfaced: 0,
@@ -221,10 +243,23 @@ function Dashboard() {
         };
       }
       try {
-        // Fan out per-source so each call stays well under the Worker 60s timeout.
-        const results = await Promise.allSettled(
-          INGESTION_SOURCES.map((source) => runIngestForSource({ data: { source } })),
-        );
+        // Fan out in bounded batches with per-source timeouts so a stalled Worker
+        // never keeps ingest.isPending locked indefinitely.
+        type SourceResult = Awaited<ReturnType<typeof runIngestForSource>>;
+        const results: PromiseSettledResult<SourceResult>[] = [];
+        for (let i = 0; i < INGESTION_SOURCES.length; i += INGEST_BATCH_CONCURRENCY) {
+          const batch = INGESTION_SOURCES.slice(i, i + INGEST_BATCH_CONCURRENCY);
+          const batchSettled = await Promise.allSettled(
+            batch.map((source) =>
+              withClientTimeout(
+                runIngestForSource({ data: { source } }),
+                INGEST_SOURCE_TIMEOUT_MS,
+                `ingest:${source}`,
+              ),
+            ),
+          );
+          results.push(...batchSettled);
+        }
         let inserted = 0;
         let enriched = 0;
         let fetched = 0;
@@ -251,16 +286,20 @@ function Dashboard() {
         }
         const surfaced = Math.max(inserted, enriched);
         const allFailed = failed === results.length;
-        await finishRefresh({
-          data: {
-            ok: !allFailed,
-            recordsScanned: fetched,
-            recordsUpdated: surfaced,
-            sourcesOk: results.length - failed,
-            sourcesFailed: failed,
-            errorMessage: errors.length ? errors.slice(0, 3).join(" | ") : undefined,
-          },
-        });
+        await withClientTimeout(
+          finishRefresh({
+            data: {
+              ok: !allFailed,
+              recordsScanned: fetched,
+              recordsUpdated: surfaced,
+              sourcesOk: results.length - failed,
+              sourcesFailed: failed,
+              errorMessage: errors.length ? errors.slice(0, 3).join(" | ") : undefined,
+            },
+          }),
+          REFRESH_LOCK_TIMEOUT_MS,
+          "completeRefresh",
+        );
         if (allFailed) throw new Error(errors[0] ?? "All sources failed");
         return { surfaced, failed, failedSources, alreadyRunning: false };
       } catch (e) {
@@ -273,12 +312,16 @@ function Dashboard() {
             alreadyRunning: true,
           };
         }
-        await finishRefresh({
-          data: {
-            ok: false,
-            errorMessage: errMsg,
-          },
-        }).catch(() => undefined);
+        await withClientTimeout(
+          finishRefresh({
+            data: {
+              ok: false,
+              errorMessage: errMsg,
+            },
+          }),
+          REFRESH_LOCK_TIMEOUT_MS,
+          "completeRefresh",
+        ).catch(() => undefined);
         throw e;
       }
     },

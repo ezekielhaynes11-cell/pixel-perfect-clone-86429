@@ -98,13 +98,21 @@ function toStatus(row: RefreshStateRow, alreadyRunning = false): RefreshStatus {
 }
 
 export function shouldAutoHealRefreshState(
-  row: Pick<RefreshStateRow, "status" | "updated_at" | "error_message">,
+  row: Pick<RefreshStateRow, "status" | "updated_at" | "error_message"> & {
+    last_attempted_at?: string | null;
+  },
   nowMs = Date.now(),
 ): boolean {
-  const isStaleRunning =
-    row.status === "running" &&
-    Boolean(row.updated_at) &&
-    nowMs - new Date(row.updated_at as string).getTime() > STALE_RUN_MS;
+  let isStaleRunning = false;
+  if (row.status === "running") {
+    const refIso = row.updated_at ?? row.last_attempted_at ?? null;
+    if (!refIso) {
+      isStaleRunning = true;
+    } else {
+      const refMs = Date.parse(refIso);
+      isStaleRunning = Number.isNaN(refMs) || nowMs - refMs > STALE_RUN_MS;
+    }
+  }
 
   const isLockCollisionError =
     row.status === "failed" &&
@@ -272,7 +280,8 @@ export const completeRefresh = createServerFn({ method: "POST" })
   .handler(async ({ data }) => {
     try {
       const now = new Date().toISOString();
-      const update = {
+      const payload = {
+        id: ROW_ID,
         status: data.ok ? "succeeded" : "failed",
         records_scanned: data.recordsScanned,
         records_updated: data.recordsUpdated,
@@ -284,8 +293,7 @@ export const completeRefresh = createServerFn({ method: "POST" })
       };
       const { data: row, error } = await supabaseAdmin
         .from("refresh_state")
-        .update(update)
-        .eq("id", ROW_ID)
+        .upsert(payload, { onConflict: "id" })
         .select(SELECT_COLS)
         .maybeSingle();
 

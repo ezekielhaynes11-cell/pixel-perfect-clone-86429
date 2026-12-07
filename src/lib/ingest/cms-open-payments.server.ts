@@ -77,7 +77,7 @@ export async function fetchCmsOpenPayments(
 
     const response = await fetch(`${url}?${qs}`, {
       headers: { Accept: "application/json" },
-      signal: AbortSignal.timeout(8_000),
+      signal: AbortSignal.timeout(5_000),
     });
 
     if (!response.ok) {
